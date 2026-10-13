@@ -1,59 +1,81 @@
-"""
-ЛР 3. Проверка статистических гипотез (МСАД)
-  3.1  Критерий согласия Пирсона: гипотеза о нормальном распределении
-  3.2  F-критерий: гипотеза о равенстве дисперсий двух нормальных совокупностей
-
-Формулы и обозначения — по лекциям Л.5 и Л.6.
-Зависимости: numpy, scipy, pandas (matplotlib — по желанию, для графика).
-"""
+import math
 import numpy as np
 import pandas as pd
 from scipy import stats
 
-pd.set_option("display.width", 200)
-pd.set_option("display.max_columns", 20)
+
+# ======================================================================
+# чтение данных и интервальный ряд возраста
+# ======================================================================
+def read_data(filename: str) -> list[int]:
+    with open(filename, "r", encoding="utf-8") as f:
+        return [int(x.strip()) for x in f.readlines() if x.strip()]
+
+
+def get_intervals_and_frequencies(data: list[int], num_groups: int):
+    x_min = min(data)
+    x_max = max(data)
+    h = math.ceil((x_max - x_min) / num_groups)
+
+    intervals, frequencies, midpoints = [], [], []
+    current_min = x_min
+    for _ in range(num_groups):
+        current_max = current_min + h - 1
+        count = sum(1 for x in data if current_min <= x <= current_max)
+        intervals.append((current_min, current_max + 1))
+        frequencies.append(count)
+        midpoints.append((current_min + current_max) / 2)
+        current_min = current_max + 1
+    return intervals, frequencies, midpoints, h
 
 
 # ======================================================================
-# ЛР 3.1. Критерий Пирсона
+# случайные выборки и интервальный ряд выборочных средних
+# ======================================================================
+def generate_samples(data, gamma=0.95, delta=3.0, num_samples=36, seed=None):
+    data = np.asarray(data)
+    std_gen = np.std(data)                       # смещённое СКО
+    t = stats.norm.ppf(1 - (1 - gamma) / 2)
+    n = int(np.ceil((t ** 2 * std_gen ** 2) / delta ** 2))
+    rng = np.random.default_rng(seed)
+    samples = [rng.choice(data, size=n, replace=True) for _ in range(num_samples)]
+    return samples, n
+
+
+def means_interval_series(samples):
+    sample_means = np.array([np.mean(s) for s in samples])
+    bins = np.arange(np.floor(sample_means.min()), np.ceil(sample_means.max()) + 1, 1)
+    hist, edges = np.histogram(sample_means, bins=bins)
+    return edges[:-1], edges[1:], hist, sample_means
+
+
+# ======================================================================
+# Критерий Пирсона
 # ======================================================================
 def laplace(z):
-    """Функция Лапласа Ф(z) = (1/sqrt(2pi)) * int_0^z exp(-t^2/2) dt  (Ф(∞)=0,5)."""
     return stats.norm.cdf(z) - 0.5
 
 
-def pearson_normality_test(lower, upper, freq, alpha=0.05, min_expected=5.0,
-                           verbose=True, title=""):
-    """
-    Проверка H0: «генеральная совокупность распределена нормально».
-
-    lower, upper : левые и правые границы интервалов (равной длины)
-    freq         : эмпирические частоты n_i
-    alpha        : уровень значимости
-    min_expected : группы с теоретической частотой меньше этого порога
-                   объединяются с соседними (в лекции рекомендуется 5-8)
-
-    Возвращает словарь с таблицей и результатами критерия.
-    """
+def pearson_normality_test(lower, upper, freq, alpha=0.05, verbose=True, title=""):
     lower = np.asarray(lower, float)
     upper = np.asarray(upper, float)
     n_i = np.asarray(freq, float)
     n = n_i.sum()
 
-    # 1. середины интервалов
+    # середины интервалов
     x_mid = (lower + upper) / 2
 
-    # 2. выборочная средняя и СКО (σ* — смещённое, как в лекции)
+    # выборочная средняя и СКО 
     mean = np.sum(x_mid * n_i) / n
     sigma = np.sqrt(np.sum(n_i * (x_mid - mean) ** 2) / n)
 
-    # 3. нормированные границы; первая = -∞, последняя = +∞
+    # нормированные границы
     z_lo = (lower - mean) / sigma
     z_hi = (upper - mean) / sigma
     z_lo[0] = -np.inf
     z_hi[-1] = np.inf
 
-    # 4. вероятности и теоретические частоты
+    # вероятности и теоретические частоты
     phi_lo = laplace(z_lo)
     phi_hi = laplace(z_hi)
     p_i = phi_hi - phi_lo
@@ -70,40 +92,14 @@ def pearson_normality_test(lower, upper, freq, alpha=0.05, min_expected=5.0,
     table.index = np.arange(1, len(table) + 1)
     table.index.name = "i"
 
-    # --- объединение малочисленных групп (замечание 1 лекции) ---
-    emp = list(n_i)
-    th = list(n_theor)
-    groups = [[i + 1] for i in range(len(emp))]   # номера исходных интервалов
-    changed = True
-    while changed and len(emp) > 1:
-        changed = False
-        for j, t in enumerate(th):
-            if t < min_expected:
-                k = j + 1 if j + 1 < len(th) else j - 1   # сосед
-                a, b = sorted((j, k))
-                emp[a] += emp[b]
-                th[a] += th[b]
-                groups[a] += groups[b]
-                del emp[b], th[b], groups[b]
-                changed = True
-                break
-    emp = np.array(emp)
-    th = np.array(th)
-    merged = len(emp) != len(n_i)
+    # малочисленные группы НЕ объединяем: используем все интервалы как есть
+    emp = n_i
+    th = n_theor
 
-    # 5. критерий Пирсона
+    # критерий Пирсона
     s = len(emp)
-    r = 2                                  # параметры нормального закона: a и σ
+    r = 2                                  
     k = s - 1 - r
-    if k < 1:
-        raise ValueError("Слишком мало групп после объединения: k = %d" % k)
-
-    chi2_terms = (emp - th) ** 2 / th
-    chi2_obs = chi2_terms.sum()
-    chi2_check = (emp ** 2 / th).sum() - n    # контроль (замечание 3 лекции)
-    chi2_crit = stats.chi2.ppf(1 - alpha, k)  # правосторонняя область
-    p_value = stats.chi2.sf(chi2_obs, k)
-    reject = chi2_obs > chi2_crit
 
     if verbose:
         print("=" * 100)
@@ -112,12 +108,27 @@ def pearson_normality_test(lower, upper, freq, alpha=0.05, min_expected=5.0,
         print(f"n = {n:.0f};  x̄* = {mean:.4f};  σ* = {sigma:.4f}")
         print(table.round(4).to_string())
         print(f"Σ p_i = {p_i.sum():.4f};  Σ n_i' = {n_theor.sum():.2f}")
-        if merged:
-            print(f"\nОбъединены малочисленные группы (n_i' < {min_expected}). "
-                  f"Группы (по номерам исходных интервалов): {groups}")
-            print(pd.DataFrame({"n_i": emp, "n_i'": th.round(3),
-                                "(n_i-n_i')²/n_i'": chi2_terms.round(4)},
-                               index=np.arange(1, s + 1)).to_string())
+
+    if k < 1:
+        msg = (f"После объединения групп осталось s = {s}, k = s - 1 - r = {k} < 1: "
+               "критерий Пирсона применить нельзя (слишком мало интервалов).")
+        if verbose:
+            print("\n" + msg)
+        return {"table": table, "mean": mean, "sigma": sigma, "n": n, "k": k,
+                "chi2_obs": None, "chi2_crit": None, "p_value": None,
+                "reject": None}
+
+    chi2_terms = (emp - th) ** 2 / th
+    chi2_obs = chi2_terms.sum()
+    chi2_check = (emp ** 2 / th).sum() - n    # контроль 
+    chi2_crit = stats.chi2.ppf(1 - alpha, k)  # правосторонняя область
+    p_value = stats.chi2.sf(chi2_obs, k)
+    reject = chi2_obs > chi2_crit
+
+    if verbose:
+        print(pd.DataFrame({"n_i": emp, "n_i'": th.round(3),
+                            "(n_i-n_i')²/n_i'": chi2_terms.round(4)},
+                           index=np.arange(1, s + 1)).to_string())
         print(f"\nЧисло групп s = {s}, число параметров r = {r}, "
               f"число степеней свободы k = s - 1 - r = {k}")
         print(f"χ²_набл = {chi2_obs:.4f}   (контроль Σn_i²/n_i' − n = {chi2_check:.4f})")
@@ -131,41 +142,12 @@ def pearson_normality_test(lower, upper, freq, alpha=0.05, min_expected=5.0,
 
     return {"table": table, "mean": mean, "sigma": sigma, "n": n, "k": k,
             "chi2_obs": chi2_obs, "chi2_crit": chi2_crit, "p_value": p_value,
-            "reject": reject, "merged": merged}
-
-
-def plot_fit(res, lower, upper, freq, path, title=""):
-    """Гистограмма эмпирических частот + теоретическая нормальная кривая."""
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    lower = np.asarray(lower, float)
-    upper = np.asarray(upper, float)
-    h = upper[0] - lower[0]
-    mid = (lower + upper) / 2
-    xs = np.linspace(lower[0], upper[-1], 300)
-    fig, ax = plt.subplots(figsize=(8, 4.5))
-    ax.bar(mid, freq, width=h, edgecolor="k", alpha=0.6, label="эмпирические частоты")
-    ax.plot(xs, res["n"] * h * stats.norm.pdf(xs, res["mean"], res["sigma"]),
-            "r-", lw=2, label="нормальная кривая")
-    ax.plot(mid, res["table"]["n_i' (теор.)"], "ko", label="теоретические частоты")
-    ax.set_title(title)
-    ax.legend()
-    fig.tight_layout()
-    fig.savefig(path, dpi=130)
-    plt.close(fig)
-
+            "reject": reject}
 
 # ======================================================================
-# ЛР 3.2. F-критерий
+# F-критерий
 # ======================================================================
 def f_test_variances(x, y, alpha=0.05, verbose=True):
-    """
-    Проверка H0: D(X) = D(Y) (нормальные совокупности, независимые выборки).
-    Вариант а) H1: D1 > D2   — правосторонняя область, F = s1²/s2²
-    Вариант б) H1: D1 != D2  — двусторонняя область; в числителе большая
-                               дисперсия, критическая точка F_кр(α/2; k1; k2)
-    """
     x = np.asarray(x, float)
     y = np.asarray(y, float)
     return f_test_from_stats(x.var(ddof=1), len(x), y.var(ddof=1), len(y),
@@ -173,26 +155,31 @@ def f_test_variances(x, y, alpha=0.05, verbose=True):
 
 
 def f_test_from_stats(s1_sq, n1, s2_sq, n2, alpha=0.05, verbose=True):
-    out = {}
-
-    # --- а) H1: D1 > D2 ---
-    k1, k2 = n1 - 1, n2 - 1
-    F_a = s1_sq / s2_sq
-    Fcr_a = stats.f.ppf(1 - alpha, k1, k2)
-    out["a"] = dict(F_obs=F_a, F_crit=Fcr_a, k1=k1, k2=k2,
-                    p_value=stats.f.sf(F_a, k1, k2), reject=F_a > Fcr_a)
-
-    # --- б) H1: D1 != D2 ---
+    # определяем большую и меньшую дисперсии
     if s1_sq >= s2_sq:
+        big, small = 1, 2
         s_big, n_big, s_small, n_small = s1_sq, n1, s2_sq, n2
     else:
+        big, small = 2, 1
         s_big, n_big, s_small, n_small = s2_sq, n2, s1_sq, n1
-    kb1, kb2 = n_big - 1, n_small - 1
-    F_b = s_big / s_small
-    Fcr_b = stats.f.ppf(1 - alpha / 2, kb1, kb2)
-    out["b"] = dict(F_obs=F_b, F_crit=Fcr_b, k1=kb1, k2=kb2,
-                    p_value=min(1.0, 2 * stats.f.sf(F_b, kb1, kb2)),
-                    reject=F_b > Fcr_b)
+
+    k1, k2 = n_big - 1, n_small - 1
+    F_obs = s_big / s_small                      # всегда >= 1
+
+    # а) H1: D1 > D2
+    Fcr_a = stats.f.ppf(1 - alpha, k1, k2)
+    p_a = stats.f.sf(F_obs, k1, k2)
+    # б) H1: D1 != D2
+    Fcr_b = stats.f.ppf(1 - alpha / 2, k1, k2)
+    p_b = min(1.0, 2 * p_a)
+
+    out = {
+        "big": big, "small": small,
+        "a": dict(F_obs=F_obs, F_crit=Fcr_a, k1=k1, k2=k2, p_value=p_a,
+                  reject=F_obs > Fcr_a),
+        "b": dict(F_obs=F_obs, F_crit=Fcr_b, k1=k1, k2=k2, p_value=p_b,
+                  reject=F_obs > Fcr_b),
+    }
 
     if verbose:
         print("=" * 100)
@@ -200,19 +187,29 @@ def f_test_from_stats(s1_sq, n1, s2_sq, n2, alpha=0.05, verbose=True):
         print("=" * 100)
         print(f"Выборка 1: n1 = {n1}, s1² = {s1_sq:.4f}")
         print(f"Выборка 2: n2 = {n2}, s2² = {s2_sq:.4f}")
+        print(f"Большая дисперсия у выборки {big} (в числитель), "
+              f"меньшая у выборки {small} (в знаменатель).")
+        print(f"F_набл = s{big}² / s{small}² = {s_big:.4f} / {s_small:.4f} = {F_obs:.4f}")
+        print(f"k1 = n{big} - 1 = {k1},  k2 = n{small} - 1 = {k2}")
+        if big == 2:
+            print("Замечание: s1² < s2², оценки не подтверждают D1 > D2; "
+                  "проверяется значимость превышения дисперсии выборки 2.")
+
         for key, label, alpha_used in (("a", "а) H1: D1 > D2", alpha),
                                        ("b", "б) H1: D1 ≠ D2", alpha / 2)):
             r = out[key]
             print(f"\n{label}")
-            print(f"  степени свободы: k1 = {r['k1']}, k2 = {r['k2']}")
             print(f"  F_набл = {r['F_obs']:.4f};  "
                   f"F_кр({alpha_used:g}; {r['k1']}; {r['k2']}) = {r['F_crit']:.4f};  "
                   f"p-value = {r['p_value']:.4f}")
             if r["reject"]:
-                print("  Вывод: F_набл > F_кр → H0 отвергается, дисперсии различаются значимо.")
+                print(f"  Вывод: F_набл > F_кр → H0 отвергается "
+                      f"(различие дисперсий значимо: {r['F_obs']:.4f} > {r['F_crit']:.4f}, "
+                      f"p = {r['p_value']:.4f} < α = {alpha:g}).")
             else:
-                print("  Вывод: F_набл < F_кр → нет оснований отвергнуть H0 "
-                      "(различие дисперсий незначимо).")
+                print(f"  Вывод: F_набл < F_кр → нет оснований отвергнуть H0 "
+                      f"(различие дисперсий незначимо: {r['F_obs']:.4f} < {r['F_crit']:.4f}, "
+                      f"p = {r['p_value']:.4f} > α = {alpha:g}).")
     return out
 
 
@@ -220,44 +217,40 @@ def f_test_from_stats(s1_sq, n1, s2_sq, n2, alpha=0.05, verbose=True):
 # Запуск
 # ======================================================================
 if __name__ == "__main__":
-    # ------------------------------------------------------------------
-    # КОНТРОЛЬНЫЕ ПРИМЕРЫ ИЗ ЛЕКЦИЙ (проверка правильности функций)
-    # ------------------------------------------------------------------
-    # Пример 4.1 (Л.5): n = 200, ожидаем x̄* = 12,63; σ* = 4,695; χ²_набл ≈ 13,07; χ²_кр = 12,59
-    lo = np.arange(4, 22, 2)
-    hi = lo + 2
-    fr = [15, 26, 25, 30, 26, 21, 24, 20, 13]
-    pearson_normality_test(lo, hi, fr, 0.05, title="Контрольный пример 4.1 из лекции Л.5")
-
-    # Пример 5.1 (Л.6): n1=12, n2=15, s1²=11,41, s2²=6,52 → F_набл=1,75; F_кр = 2,565 и 3,095
-    f_test_from_stats(11.41, 12, 6.52, 15, 0.05)
-
-    # ------------------------------------------------------------------
-    # ВАШИ ДАННЫЕ — ЗАМЕНИТЕ БЛОК ЗАГЛУШЕК НА РЕЗУЛЬТАТЫ ЛР №1 и ЛР №2
-    # ------------------------------------------------------------------
     ALPHA = 0.05
+    NUM_GROUPS = 7
+    SEED = None
 
-    # ЛР 3.1.1: интервальный ряд ВОЗРАСТА (ЛР №1): границы интервалов и частоты
-    age_lower = ...   # например: [14, 20, 26, ...]
-    age_upper = ...
-    age_freq = ...
 
-    # ЛР 3.1.2: интервальный ряд СРЕДНЕГО ВОЗРАСТА (ЛР №2)
-    mean_lower = ...
-    mean_upper = ...
-    mean_freq = ...
+    data = read_data("Lab3/data.txt")
 
-    # ЛР 3.2: две выборки возраста (из ЛР №2)
-    sample1 = ...     # напр. np.loadtxt("sample1.txt")  или  df["age"].sample(n, random_state=1)
-    sample2 = ...
+    #  интервальный ряд ВОЗРАСТА 
+    intervals, frequencies, _, _ = get_intervals_and_frequencies(data, NUM_GROUPS)
+    age_lower = [iv[0] for iv in intervals]
+    age_upper = [iv[1] for iv in intervals]
+    age_freq = frequencies
+    if sum(age_freq) != len(data):
+        print(f"В интервальный ряд попало {sum(age_freq)} из {len(data)} "
+              "значений (при h = ceil((max-min)/k) последний интервал может не "
+              "доставать до максимума).")
 
-    if age_lower is not ...:
-        res1 = pearson_normality_test(age_lower, age_upper, age_freq, ALPHA,
-                                      title="1) Возраст")
-        plot_fit(res1, age_lower, age_upper, age_freq, "fit_age.png", "Возраст")
-    if mean_lower is not ...:
-        res2 = pearson_normality_test(mean_lower, mean_upper, mean_freq, ALPHA,
-                                      title="2) Средний возраст")
-        plot_fit(res2, mean_lower, mean_upper, mean_freq, "fit_mean_age.png", "Средний возраст")
-    if sample1 is not ... and sample2 is not ...:
-        f_test_variances(sample1, sample2, ALPHA)
+    samples, n_sample = generate_samples(data, gamma=0.95, delta=3.0,
+                                         num_samples=36, seed=SEED)
+    mean_lower, mean_upper, mean_freq, sample_means = means_interval_series(samples)
+
+    # две случайные выборки возраста 
+    sample1, sample2 = samples[0], samples[1]
+
+    # ------------------------------------------------------------------
+    # Критерий Пирсона
+    # ------------------------------------------------------------------
+    res1 = pearson_normality_test(age_lower, age_upper, age_freq, ALPHA,
+                                  title="1) Возраст")
+
+    res2 = pearson_normality_test(mean_lower, mean_upper, mean_freq, ALPHA,
+                                  title="2) Средний возраст (36 выборок по %d)" % n_sample)
+
+    # ------------------------------------------------------------------
+    # F-критерий
+    # ------------------------------------------------------------------
+    f_test_variances(sample1, sample2, ALPHA)
