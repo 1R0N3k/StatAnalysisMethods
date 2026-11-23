@@ -132,6 +132,7 @@ def generate_samples(
 # ----------------------------------------------------------------------
 def corrected_variance(sample):
 
+
     x = np.asarray(sample, dtype=float)
 
     if x.ndim != 1 or x.size < 2:
